@@ -766,7 +766,12 @@ class Scheduler(SchedulerInterface):
         if max_model_len is not None:
             if max_model_len <= 0:
                 raise ValueError("max_model_len must be positive")
+            if max_model_len > self.max_model_len:
+                raise ValueError(
+                    "raising max_model_len needs the KV cache manager rebuilt"
+                )
             self.max_model_len = max_model_len
+            self.kv_cache_manager.max_model_len = max_model_len
         return {
             "max_num_batched_tokens": self._dev_token_budget,
             "max_model_len": self.max_model_len,
