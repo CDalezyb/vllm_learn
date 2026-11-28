@@ -46,8 +46,9 @@ PARAMS: dict[str, Param] = {
         "max_model_len",
         "worker",
         "request_buffers",
-        "Longest sequence the engine accepts. Lowering is supported; raising "
-        "needs the KV cache manager rebuilt, so it is refused.",
+        "Longest sequence the engine accepts. Not replaceable yet: the KV "
+        "cache manager and its coordinators keep the value they were built "
+        "with, and a changed length device-asserts.",
     ),
     "max_num_scheduled_tokens": Param(
         "max_num_scheduled_tokens",
@@ -104,10 +105,9 @@ def validate(values: dict[str, Any], engine: Any) -> dict[str, int]:
                 f"max_model_len {checked['max_model_len']} exceeds what the "
                 f"{blocks} KV blocks of {block_size} tokens can hold ({widest})"
             )
-        if checked["max_model_len"] > scheduler.max_model_len:
-            raise ValueError(
-                "raising max_model_len needs the KV cache manager and its "
-                "coordinators rebuilt; lowering it is supported"
-            )
+        raise ValueError(
+            "max_model_len is not replaceable yet: the KV cache manager and its "
+            "coordinators keep the value they were built with"
+        )
 
     return checked
