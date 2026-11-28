@@ -16,7 +16,12 @@ from vllm import ir
 
 
 @ir.ops.rms_norm.register_impl("dev_test_provider")
-def impl(x, weight, epsilon, variance_size=None):
+def impl(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    epsilon: float,
+    variance_size: int | None = None,
+) -> torch.Tensor:
     variance = x.float().pow(2).mean(dim=-1, keepdim=True)
     out = (x.float() * torch.rsqrt(variance + epsilon)).to(x.dtype)
     return out if weight is None else out * weight
