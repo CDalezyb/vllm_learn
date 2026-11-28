@@ -1383,6 +1383,32 @@ class AsyncLLM(EngineClient):
             method, timeout, args, kwargs
         )
 
+    async def dev_apply_params(
+        self, params: dict[str, int], wait_empty: bool = True
+    ) -> dict:
+        """Replace start-up parameters on a drained engine (dev only)."""
+        if wait_empty:
+            await self.engine_core.pause_scheduler_async("wait", False)
+        try:
+            for _ in range(600):
+                result = await self.engine_core.call_utility_async(
+                    "dev_apply_params", json.dumps({"params": params})
+                )
+                if (
+                    result.get("applied")
+                    or result.get("reason") != "engine is not empty"
+                ):
+                    return result
+                await asyncio.sleep(1)
+            raise TimeoutError("engine did not drain before the parameter change")
+        finally:
+            if wait_empty:
+                await self.engine_core.resume_scheduler_async()
+
+    async def dev_get_params(self) -> dict[str, int]:
+        """Report the parameter values in force (dev only)."""
+        return await self.engine_core.call_utility_async("dev_get_params")
+
     async def wait_for_requests_to_drain(self, drain_timeout: int = 300):
         """Wait for all requests to be drained."""
         start_time = time.time()

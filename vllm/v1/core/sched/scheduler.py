@@ -159,6 +159,9 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_scheduled_tokens is not None
             else self.scheduler_config.max_num_batched_tokens
         )
+        # Dev-time overrides installed by dev_set_params; None means "config".
+        self._dev_token_budget: int | None = None
+        self._dev_max_num_scheduled_tokens: int | None = None
         self.adaptive_long_prefill_threshold = (
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )
@@ -729,6 +732,47 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def dev_set_params(
+        self,
+        max_num_batched_tokens: int | None = None,
+        max_model_len: int | None = None,
+        max_num_scheduled_tokens: int | None = None,
+    ) -> dict[str, int | None]:
+        """Install dev-time parameter values. The engine must be drained.
+
+        Args:
+            max_num_batched_tokens: New per-step token budget.
+            max_model_len: New longest sequence length.
+            max_num_scheduled_tokens: Budget to fill in one step; capped by
+                `max_num_batched_tokens`.
+
+        Returns:
+            The values in force after the call.
+        """
+        if max_num_batched_tokens is not None:
+            if max_num_batched_tokens <= 0:
+                raise ValueError("max_num_batched_tokens must be positive")
+            self._dev_token_budget = max_num_batched_tokens
+            self.max_num_scheduled_tokens = max_num_batched_tokens
+        if max_num_scheduled_tokens is not None:
+            limit = self._dev_token_budget
+            if limit is not None and max_num_scheduled_tokens > limit:
+                raise ValueError(
+                    f"max_num_scheduled_tokens {max_num_scheduled_tokens} exceeds "
+                    f"the token budget {limit}"
+                )
+            self._dev_max_num_scheduled_tokens = max_num_scheduled_tokens
+            self.max_num_scheduled_tokens = max_num_scheduled_tokens
+        if max_model_len is not None:
+            if max_model_len <= 0:
+                raise ValueError("max_model_len must be positive")
+            self.max_model_len = max_model_len
+        return {
+            "max_num_batched_tokens": self._dev_token_budget,
+            "max_model_len": self.max_model_len,
+            "max_num_scheduled_tokens": self.max_num_scheduled_tokens,
+        }
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -758,7 +802,11 @@ class Scheduler(SchedulerInterface):
         token_budget = self.max_num_scheduled_tokens
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
-        input_budget = self.scheduler_config.max_num_batched_tokens
+        input_budget = (
+            self._dev_token_budget
+            if self._dev_token_budget is not None
+            else self.scheduler_config.max_num_batched_tokens
+        )
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0

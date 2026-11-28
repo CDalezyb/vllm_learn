@@ -63,3 +63,7 @@ def register_vllm_dev_api_routers(app: FastAPI):
     from .dev.sleep.api_router import attach_router as attach_sleep_router
 
     attach_sleep_router(app)
+
+    from .dev.config.api_router import attach_router as attach_config_router
+
+    attach_config_router(app)

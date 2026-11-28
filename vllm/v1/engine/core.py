@@ -1045,6 +1045,76 @@ class EngineCore:
                 raise
             self._fail_checkpoint(e)
 
+    def dev_get_params(self) -> dict[str, int]:
+        """Report the parameter values currently in force."""
+        from vllm.dev.params import dev_config_enabled
+
+        if not dev_config_enabled():
+            raise RuntimeError("VLLM_DEV_CONFIG is not enabled")
+        budget = self.scheduler._dev_token_budget
+        return {
+            "max_num_batched_tokens": (
+                budget
+                if budget is not None
+                else self.vllm_config.scheduler_config.max_num_batched_tokens
+            ),
+            "max_model_len": self.scheduler.max_model_len,
+            "max_num_scheduled_tokens": self.scheduler.max_num_scheduled_tokens,
+        }
+
+    def dev_apply_params(self, payload_json: str) -> dict:
+        """Replace start-up parameters on a drained engine.
+
+        Args:
+            payload_json: JSON object with a `params` mapping of parameter name
+                to new integer value.
+
+        Returns:
+            Whether the values were applied, what the workers rebuilt, and how
+            long it took.
+        """
+        import json
+
+        from vllm.dev.params import PARAMS, dev_config_enabled, validate
+
+        if not dev_config_enabled():
+            raise RuntimeError("VLLM_DEV_CONFIG is not enabled")
+        payload = json.loads(payload_json)
+        values = validate(payload.get("params") or {}, self)
+
+        if self.scheduler.running or self.scheduler.waiting:
+            return {
+                "applied": False,
+                "reason": "engine is not empty",
+                "running": len(self.scheduler.running),
+                "waiting": len(self.scheduler.waiting),
+            }
+
+        current = self.dev_get_params()
+        start = time.perf_counter()
+        workers = None
+        if any(PARAMS[name].scope == "worker" for name in values):
+            rebuild = json.dumps(
+                {
+                    "max_num_batched_tokens": values.get(
+                        "max_num_batched_tokens",
+                        current["max_num_batched_tokens"],
+                    ),
+                    "max_model_len": values.get(
+                        "max_model_len", current["max_model_len"]
+                    ),
+                }
+            )
+            workers = self.collective_rpc("dev_set_params", args=(rebuild,))
+
+        applied = self.scheduler.dev_set_params(**values)
+        return {
+            "applied": True,
+            "workers": workers,
+            "scheduler": applied,
+            "seconds": round(time.perf_counter() - start, 3),
+        }
+
     def pause_scheduler(
         self,
         mode: PauseMode = "abort",

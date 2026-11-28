@@ -302,17 +302,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.speculative_config.speculator_config.prefer_dense_token_history
         )
 
+        # Kept for dev_rebuild, which re-creates the request states at a new size.
+        self._req_states_kwargs = {
+            "num_speculative_steps": self.num_speculative_steps,
+            "vocab_size": self.vocab_size,
+            "device": self.device,
+            "num_prefill_lookahead": num_prefill_lookahead,
+            "use_dense_all_token_ids": use_dense_all_token_ids,
+        }
+
         # General request states.
-        self.req_states = RequestState(
-            max_num_reqs=self.max_num_reqs,
-            max_model_len=self.max_model_len,
-            max_num_batched_tokens=self.max_num_tokens,
-            num_speculative_steps=self.num_speculative_steps,
-            vocab_size=self.vocab_size,
-            device=self.device,
-            num_prefill_lookahead=num_prefill_lookahead,
-            use_dense_all_token_ids=use_dense_all_token_ids,
-        )
+        self.req_states = self._make_req_states(self.max_num_tokens, self.max_model_len)
 
         # Speculative decoding.
         self.speculator = None
@@ -688,6 +688,88 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
         return configs
 
+    def _make_req_states(self, max_num_tokens: int, max_model_len: int) -> RequestState:
+        return RequestState(
+            max_num_reqs=self.max_num_reqs,
+            max_model_len=max_model_len,
+            max_num_batched_tokens=max_num_tokens,
+            **self._req_states_kwargs,
+        )
+
+    def _make_block_tables(
+        self, max_num_tokens: int, max_num_blocks_per_group: list[int]
+    ) -> BlockTables:
+        kv_cache_groups = self.kv_cache_config.kv_cache_groups
+        return BlockTables(
+            block_sizes=[g.block_size for g in kv_cache_groups],
+            max_num_reqs=self.max_num_reqs,
+            max_num_batched_tokens=max_num_tokens,
+            max_num_blocks_per_group=max_num_blocks_per_group,
+            device=self.device,
+            slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
+            dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
+            sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
+            cp_size=self.dcp_size,
+            cp_rank=self.dcp_rank,
+            cp_interleave=self.cp_interleave,
+        )
+
+    def dev_rebuild(
+        self, max_num_tokens: int, max_model_len: int
+    ) -> dict[str, dict[str, int]]:
+        """Re-create the buffers sized by the step budget and the context length.
+
+        The engine must be drained: the request states and the per-request
+        block tables are replaced, so any in-flight request would lose its
+        bookkeeping.
+
+        Args:
+            max_num_tokens: New per-step token budget.
+            max_model_len: New longest sequence length.
+
+        Returns:
+            The previous and current sizes.
+
+        Raises:
+            RuntimeError: The rebuild is not supported on this configuration.
+        """
+        if not self.is_first_pp_rank or self.use_pp:
+            raise RuntimeError(
+                "replacing these parameters is not supported with pipeline parallelism"
+            )
+        previous = {
+            "max_num_tokens": self.max_num_tokens,
+            "max_model_len": self.max_model_len,
+        }
+        max_num_blocks_per_group = [
+            g.block_table_width(self.vllm_config, max_model_len)
+            for g in self.kv_cache_config.kv_cache_groups
+        ]
+        self.max_num_tokens = max_num_tokens
+        self.max_model_len = max_model_len
+        self.req_states = self._make_req_states(max_num_tokens, max_model_len)
+        self.block_tables = self._make_block_tables(
+            max_num_tokens, max_num_blocks_per_group
+        )
+        self.input_buffers = InputBuffers(
+            max_num_reqs=self.max_num_reqs,
+            max_num_tokens=max_num_tokens,
+            device=self.device,
+        )
+        if self.fast_prefill is not None:
+            self.fast_prefill = FastPrefillHelper(
+                self.cudagraph_manager, max_num_tokens
+            )
+        if self.pcp_manager is not None:
+            self.pcp_manager.set_block_tables(self.block_tables)
+        return {
+            "previous": previous,
+            "current": {
+                "max_num_tokens": max_num_tokens,
+                "max_model_len": max_model_len,
+            },
+        }
+
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
@@ -775,18 +857,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_admitted_drafts_to_host=self.batch_sharder is not None,
         )
 
-        self.block_tables = BlockTables(
-            block_sizes=[g.block_size for g in kv_cache_groups],
-            max_num_reqs=self.max_num_reqs,
-            max_num_batched_tokens=self.max_num_tokens,
-            max_num_blocks_per_group=max_num_blocks_per_group,
-            device=self.device,
-            slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
-            dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
-            sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
-            cp_size=self.dcp_size,
-            cp_rank=self.dcp_rank,
-            cp_interleave=self.cp_interleave,
+        self.block_tables = self._make_block_tables(
+            self.max_num_tokens, max_num_blocks_per_group
         )
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
