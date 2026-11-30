@@ -13,6 +13,7 @@ from typing import ClassVar
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.import_utils import PlaceholderModule
 
+from .apply import HttpApplier
 from .param_sweep import ParameterSweep, ParameterSweepItem
 from .server import ServerProcess
 from .utils import sanitize_filename
@@ -316,20 +317,82 @@ def run_combs(
     warmup_num_prompts: int,
     dry_run: bool,
     continue_on_error: bool = False,
+    applier: HttpApplier | None = None,
+):
+    all_data = list[dict[str, object]]()
+    shared_server = None
+    if applier is not None and not dry_run:
+        shared_server = ServerProcess(serve_cmd, after_bench_cmd, show_stdout=show_stdout)
+        shared_server.start()
+        shared_server.wait_until_ready(timeout=server_ready_timeout)
+    try:
+        all_data = _run_combs(
+            serve_cmd=serve_cmd,
+            bench_cmd=bench_cmd,
+            after_bench_cmd=after_bench_cmd,
+            show_stdout=show_stdout,
+            server_ready_timeout=server_ready_timeout,
+            serve_params=serve_params,
+            bench_params=bench_params,
+            link_vars=link_vars,
+            experiment_dir=experiment_dir,
+            num_runs=num_runs,
+            warmup_num_prompts=warmup_num_prompts,
+            dry_run=dry_run,
+            continue_on_error=continue_on_error,
+            applier=applier,
+            shared_server=shared_server,
+        )
+    finally:
+        if shared_server is not None:
+            shared_server.stop()
+    return all_data
+
+
+def _run_combs(
+    serve_cmd: list[str],
+    bench_cmd: list[str],
+    after_bench_cmd: list[str],
+    *,
+    show_stdout: bool,
+    server_ready_timeout: int,
+    serve_params: ParameterSweep,
+    bench_params: ParameterSweep,
+    link_vars: list[tuple[str, str]],
+    experiment_dir: Path,
+    num_runs: int,
+    warmup_num_prompts: int,
+    dry_run: bool,
+    continue_on_error: bool,
+    applier: HttpApplier | None,
+    shared_server: ServerProcess | None,
 ):
     all_data = list[dict[str, object]]()
     for serve_comb in serve_params:
         try:
-            with server_ctx(
-                serve_cmd,
-                after_bench_cmd,
-                show_stdout=show_stdout,
-                serve_comb=serve_comb,
-                bench_params=bench_params,
-                experiment_dir=experiment_dir,
-                dry_run=dry_run,
-                server_ready_timeout=server_ready_timeout,
-            ) as server:
+            apply_seconds = None
+            if shared_server is not None:
+                server_context = contextlib.nullcontext(shared_server)
+                if not dry_run and applier is not None:
+                    apply_seconds = applier.apply(serve_comb)
+                    print(
+                        "[APPLIED] "
+                        f"{serve_comb.name or '(default)'} in {apply_seconds} s"
+                    )
+                else:
+                    print(f"[SKIP APPLY] dry run: {serve_comb}")
+            else:
+                server_context = server_ctx(
+                    serve_cmd,
+                    after_bench_cmd,
+                    show_stdout=show_stdout,
+                    serve_comb=serve_comb,
+                    bench_params=bench_params,
+                    experiment_dir=experiment_dir,
+                    dry_run=dry_run,
+                    server_ready_timeout=server_ready_timeout,
+                )
+            with server_context as server:
                 for bench_comb in bench_params:
                     base_path = _get_comb_base_path(
                         experiment_dir, serve_comb, bench_comb
@@ -349,6 +412,9 @@ def run_combs(
                     )
 
                     if comb_data is not None:
+                        if apply_seconds is not None:
+                            for row in comb_data:
+                                row["apply_seconds"] = apply_seconds
                         all_data.extend(comb_data)
         except Exception as exc:
             if not continue_on_error:
@@ -403,6 +469,9 @@ class SweepServeArgs:
     continue_on_error: bool
     dry_run: bool
     resume: bool
+    apply_url: str | None
+    apply_json: str
+    apply_timeout: float
 
     parser_name: ClassVar[str] = "serve"
     parser_help: ClassVar[str] = "Run vLLM server benchmark under multiple settings."
@@ -457,6 +526,9 @@ class SweepServeArgs:
             dry_run=args.dry_run,
             resume=args.resume,
             server_ready_timeout=args.server_ready_timeout,
+            apply_url=args.apply_url,
+            apply_json=args.apply_json,
+            apply_timeout=args.apply_timeout,
         )
 
     @classmethod
@@ -479,6 +551,27 @@ class SweepServeArgs:
             default=None,
             help="After a benchmark run is complete, invoke this command instead of "
             "the default `ServerWrapper.clear_cache()`.",
+        )
+        parser.add_argument(
+            "--apply-url",
+            type=str,
+            default=None,
+            help="Apply each sweep point to this URL instead of restarting the "
+            "server, so the point costs an apply rather than a restart. "
+            "The body is `--apply-json` with `$name` replaced by the point's "
+            "value for `name`.",
+        )
+        parser.add_argument(
+            "--apply-json",
+            type=str,
+            default="{}",
+            help="JSON body template for `--apply-url`.",
+        )
+        parser.add_argument(
+            "--apply-timeout",
+            type=float,
+            default=600.0,
+            help="Seconds to wait for one application to `--apply-url`.",
         )
         parser.add_argument(
             "--show-stdout",
@@ -619,6 +712,11 @@ class SweepServeArgs:
 
 def run_main(args: SweepServeArgs):
     experiment_dir = args.resolve_experiment_dir()
+    applier = (
+        HttpApplier(args.apply_url, args.apply_json, args.apply_timeout)
+        if args.apply_url
+        else None
+    )
 
     with args.run_ctx(experiment_dir):
         return run_combs(
@@ -635,6 +733,7 @@ def run_main(args: SweepServeArgs):
             warmup_num_prompts=args.warmup_num_prompts,
             dry_run=args.dry_run,
             continue_on_error=args.continue_on_error,
+            applier=applier,
         )
 
 
