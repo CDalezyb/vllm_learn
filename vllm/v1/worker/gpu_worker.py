@@ -1307,6 +1307,12 @@ class Worker(WorkerBase):
             num_kv_blocks=num_kv_blocks,
         )
 
+    def dev_set_params(self, payload_json: str) -> dict[str, Any]:
+        """Rebuild this worker's buffers for new parameter values (dev only)."""
+        from vllm.dev.worker import set_params
+
+        return set_params(self, payload_json)
+
     def _maybe_activate_jit_monitor(self) -> None:
         # When JIT warmup is disabled (e.g. enforce_eager), runtime JIT
         # compilation is expected, so monitoring would only produce noise

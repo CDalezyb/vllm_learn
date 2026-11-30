@@ -305,6 +305,16 @@ class EngineClient(ABC):
         """Perform a collective RPC call to the given path."""
         raise NotImplementedError
 
+    async def dev_apply_params(
+        self, params: dict[str, int], wait_empty: bool = True, dry_run: bool = False
+    ) -> dict:
+        """Replace start-up parameters without restarting (dev only)."""
+        raise NotImplementedError
+
+    async def dev_get_params(self) -> dict[str, int]:
+        """Report the parameter values in force (dev only)."""
+        raise NotImplementedError
+
     async def compute_weight_checksums(self) -> list[dict[str, str]]:
         """Return rank-qualified weight digests from every worker of every engine."""
         raise NotImplementedError

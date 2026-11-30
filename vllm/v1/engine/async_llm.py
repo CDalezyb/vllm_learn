@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import json
 import os
 import socket
 import time
@@ -1382,6 +1383,37 @@ class AsyncLLM(EngineClient):
         return await self.engine_core.collective_rpc_async(
             method, timeout, args, kwargs
         )
+
+    async def dev_apply_params(
+        self, params: dict[str, int], wait_empty: bool = True, dry_run: bool = False
+    ) -> dict:
+        """Replace start-up parameters on a drained engine (dev only)."""
+        if dry_run:
+            return await self.engine_core.call_utility_async(
+                "dev_apply_params",
+                json.dumps({"params": params, "dry_run": True}),
+            )
+        if wait_empty:
+            await self.engine_core.pause_scheduler_async("wait", False)
+        try:
+            for _ in range(600):
+                result = await self.engine_core.call_utility_async(
+                    "dev_apply_params", json.dumps({"params": params})
+                )
+                if (
+                    result.get("applied")
+                    or result.get("reason") != "engine is not empty"
+                ):
+                    return result
+                await asyncio.sleep(1)
+            raise TimeoutError("engine did not drain before the parameter change")
+        finally:
+            if wait_empty:
+                await self.engine_core.resume_scheduler_async()
+
+    async def dev_get_params(self) -> dict[str, int]:
+        """Report the parameter values in force (dev only)."""
+        return await self.engine_core.call_utility_async("dev_get_params")
 
     async def wait_for_requests_to_drain(self, drain_timeout: int = 300):
         """Wait for all requests to be drained."""

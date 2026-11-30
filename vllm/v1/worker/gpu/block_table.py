@@ -109,6 +109,17 @@ class BlockTables:
 
         self.init_block_table_layout_tensors()
 
+    def resize_token_dim(self, max_num_batched_tokens: int) -> None:
+        """Replace the per-token buffers for a new step budget.
+
+        A dev-time budget change replaces the slot mappings the model writes
+        slot indices into; the per-request block tables are untouched.
+        """
+        self.max_num_batched_tokens = max_num_batched_tokens
+        self.slot_mappings = make_slot_mappings(
+            self.num_kv_cache_groups, max_num_batched_tokens, self.device
+        )
+
     def _make_ptr_tensor(self, x: Iterable[torch.Tensor]) -> torch.Tensor:
         # NOTE(woosuk): Use uint64 instead of int64 to cover all possible addresses.
         return torch.tensor(
